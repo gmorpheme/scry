@@ -271,7 +271,8 @@ pub struct BinderItemLocation<'a> {
 /// An iterator over binder items
 pub struct BinderIterator<'a> {
     root_queue: VecDeque<&'a BinderItem>,
-    stack: Vec<&'a BinderItem>,
+    // Each frame holds an ancestor and its remaining children in document order.
+    stack: Vec<(&'a BinderItem, std::slice::Iter<'a, BinderItem>)>,
 }
 
 impl<'a> BinderIterator<'a> {
@@ -291,45 +292,76 @@ impl<'a> BinderIterator<'a> {
     }
 }
 
-// impl<'a> Iterator for BinderIterator<'a> {
-//     type Item = &'a BinderItem;
-
-//     fn next(&mut self) -> Option<Self::Item> {
-//         if let Some(item) = self.stack.pop() {
-//             if !item.children.binder_items.is_empty() {
-//                 self.stack.extend(item.children.binder_items.iter().rev());
-//                 Some(item)
-//             } else {
-//                 Some(item)
-//             }
-//         } else {
-//             None
-//         }
-//     }
-// }
-
 impl<'a> Iterator for BinderIterator<'a> {
     type Item = BinderItemLocation<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(item) = self.stack.last().copied() {
-            if !item.children.binder_items.is_empty() {
-                self.stack.extend(item.children.binder_items.iter().rev());
-                let parents = self.stack.clone();
-                Some(BinderItemLocation { item, parents })
-            } else {
-                let parents = self.stack.clone();
+        let item = loop {
+            if let Some((_, children)) = self.stack.last_mut() {
+                if let Some(child) = children.next() {
+                    break child;
+                }
                 self.stack.pop();
-                Some(BinderItemLocation { item, parents })
+            } else {
+                break self.root_queue.pop_front()?;
             }
-        } else if let Some(item) = self.root_queue.pop_front() {
-            self.stack.push(item);
-            Some(BinderItemLocation {
-                item,
-                parents: vec![],
-            })
-        } else {
-            None
+        };
+
+        let parents = self.stack.iter().map(|(parent, _)| *parent).collect();
+        if !item.children.binder_items.is_empty() {
+            self.stack.push((item, item.children.binder_items.iter()));
         }
+        Some(BinderItemLocation { item, parents })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quick_xml::de::from_str;
+
+    #[test]
+    fn leaf_is_visited_once() {
+        let leaf: BinderItem = from_str("<BinderItem><Title>Notes</Title></BinderItem>").unwrap();
+        let mut items = leaf.iter();
+        let first = items.next().unwrap();
+        assert_eq!(first.item, &leaf);
+        assert!(first.parents.is_empty());
+        assert!(items.next().is_none());
+    }
+
+    #[test]
+    fn binder_visits_items_in_order_with_only_their_ancestors() {
+        let binder: Binder = from_str(
+            r#"<Binder>
+                <BinderItem>
+                    <Title>Draft</Title>
+                    <Children>
+                        <BinderItem>
+                            <Title>Part</Title>
+                            <Children><BinderItem><Title>Chapter</Title></BinderItem></Children>
+                        </BinderItem>
+                        <BinderItem><Title>Afterword</Title></BinderItem>
+                    </Children>
+                </BinderItem>
+                <BinderItem><Title>Research</Title></BinderItem>
+            </Binder>"#,
+        )
+        .unwrap();
+
+        let mut items = binder.iter();
+        for (title, parents) in [
+            ("Draft", vec![]),
+            ("Part", vec!["Draft"]),
+            ("Chapter", vec!["Draft", "Part"]),
+            ("Afterword", vec!["Draft"]),
+            ("Research", vec![]),
+        ] {
+            let entry = items.next().unwrap();
+            assert_eq!(entry.item.title, title);
+            let path: Vec<_> = entry.parents.iter().map(|p| p.title.as_str()).collect();
+            assert_eq!(path, parents);
+        }
+        assert!(items.next().is_none());
     }
 }
